@@ -1,4 +1,5 @@
 """Подключение к PostgreSQL и модель события Hikvision."""
+import logging
 import os
 import re
 from datetime import datetime, timezone
@@ -7,6 +8,10 @@ from sqlalchemy import DateTime, Integer, String, Text, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column
+
+from branches import BRANCHES
+
+logger = logging.getLogger("hikvision.db")
 
 # Пример: postgresql+asyncpg://user:password@localhost:5432/hikvision
 DATABASE_URL = os.environ["DATABASE_URL"]
@@ -23,7 +28,19 @@ MIGRATIONS = [
     "ALTER TABLE hik_events ADD COLUMN IF NOT EXISTS headers JSONB",
     "ALTER TABLE hik_events ADD COLUMN IF NOT EXISTS raw_body TEXT",
     "ALTER TABLE hik_events ADD COLUMN IF NOT EXISTS parts JSONB",
+    "ALTER TABLE hik_events ADD COLUMN IF NOT EXISTS mac_address VARCHAR(17)",
+    "ALTER TABLE hik_events ADD COLUMN IF NOT EXISTS branch VARCHAR(32)",
+    "CREATE INDEX IF NOT EXISTS ix_hik_events_branch ON hik_events (branch)",
 ]
+
+# Старые события без филиала размечаем по MAC из JSON (только незаполненные)
+BACKFILL_BRANCH_SQL = text(
+    """
+    UPDATE hik_events SET branch = :code
+    WHERE branch IS NULL
+      AND regexp_replace(lower(payload->0->>'macAddress'), '[^0-9a-f]', '', 'g') = ANY(:macs)
+    """
+)
 
 XML_EVENT_TYPE = re.compile(r"<eventType>\s*([^<]+?)\s*</eventType>")
 
@@ -55,6 +72,10 @@ class HikEvent(Base):
     payload: Mapped[list] = mapped_column(JSONB, default=list)
     # Имена всех сохранённых файлов
     images: Mapped[list] = mapped_column(JSONB, default=list)
+    # MAC терминала, приславшего событие (aa:bb:cc:dd:ee:ff)
+    mac_address: Mapped[str | None] = mapped_column(String(17), nullable=True)
+    # Код филиала (TCM, Park...) по MAC; NULL - терминал не привязан
+    branch: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
 
 
 async def init_db() -> None:
@@ -62,6 +83,12 @@ async def init_db() -> None:
         await conn.run_sync(Base.metadata.create_all)
         for statement in MIGRATIONS:
             await conn.execute(text(statement))
+        for branch in BRANCHES:
+            result = await conn.execute(
+                BACKFILL_BRANCH_SQL, {"code": branch.code, "macs": list(branch.macs)}
+            )
+            if result.rowcount:
+                logger.info("Backfilled branch %s for %s old events", branch.code, result.rowcount)
 
 
 def detect_event_type(payload: list) -> str | None:
@@ -87,6 +114,8 @@ async def save_event(
     parts: list,
     payload: list,
     files: list[str],
+    mac_address: str | None,
+    branch: str | None,
 ) -> HikEvent:
     async with SessionLocal() as session:
         event = HikEvent(
@@ -101,6 +130,8 @@ async def save_event(
             parts=parts,
             payload=payload,
             images=files,
+            mac_address=mac_address,
+            branch=branch,
         )
         session.add(event)
         await session.commit()

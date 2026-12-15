@@ -1,8 +1,12 @@
 """Приём событий Hikvision (HTTP Listening) через FastAPI с сохранением в PostgreSQL.
 
-Настройка камеры: Configuration -> Network -> Advanced -> HTTP Listening
+Настройка терминала: Configuration -> Network -> Advanced -> HTTP Listening
   Адрес: hik-getaway.mado.uz, Port: 80, Protocol: HTTP
   URL: /api/v1/getaway/hikvision?token=<GATEWAY_TOKEN>
+
+Все терминалы всех филиалов шлют на один и тот же адрес. Филиал определяется
+по MAC-адресу терминала из тела события (настройка BRANCHES, см. branches.py)
+и пишется в поле branch.
 
 Запросы без верного токена отклоняются с кодом 401. Токен принимается:
   - в заголовке X-Gateway-Token (предпочтительно),
@@ -17,7 +21,7 @@ multipart (JSON/XML и файлы любого типа). Сам токен в �
 пишется в базу посещаемости (см. attendance.py).
 
 Если заданы TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID, каждый проход сотрудника
-дополнительно отправляется в Telegram-группу (см. telegram_notify.py).
+дополнительно отправляется в Telegram - в тему своего филиала (см. telegram_notify.py).
 """
 import asyncio
 import hmac
@@ -33,6 +37,7 @@ from fastapi import Depends, FastAPI, HTTPException, Request
 from starlette.datastructures import UploadFile
 
 from attendance import forward_payload as forward_attendance
+from branches import BRANCHES, Branch, extract_mac, find_branch, format_mac
 from config import FILES_DIR
 from dashboard import router as dashboard_router
 from db import init_db, save_event
@@ -58,6 +63,7 @@ BACKGROUND_TASKS: set[asyncio.Task] = set()
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     await init_db()
+    logger.info("Branches: %s", ", ".join(b.code for b in BRANCHES) or "не настроены")
     # Приём нажатий кнопки «События за день» в Telegram
     poller = asyncio.create_task(poll_callbacks())
     yield
@@ -111,9 +117,10 @@ def save_file(data: bytes, original_name: str) -> str:
     return filename
 
 
-def forward_in_background(payload: list, files: list[str]) -> None:
+def forward_in_background(payload: list, files: list[str], branch: Branch | None) -> None:
     """Пересылка в базу посещаемости и Telegram не должна задерживать ответ камере."""
-    for coro in (forward_attendance(payload), forward_telegram(payload, files)):
+    branch_code = branch.code if branch else None
+    for coro in (forward_attendance(payload, branch_code), forward_telegram(payload, files, branch)):
         task = asyncio.create_task(coro)
         BACKGROUND_TASKS.add(task)
         task.add_done_callback(BACKGROUND_TASKS.discard)
@@ -169,6 +176,11 @@ async def hikvision_webhook(request: Request) -> dict:
                 # Бинарное тело без multipart сохраняем файлом
                 files.append(save_file(body, "body.bin"))
         client_ip = request.client.host if request.client else None
+        mac = extract_mac(payload)
+        branch = find_branch(mac)
+        if BRANCHES and not branch:
+            # Подсказка для настройки: этот MAC нужно добавить в BRANCHES
+            logger.warning("Event from unknown terminal mac=%s ip=%s", format_mac(mac) or "-", client_ip)
         await save_event(
             client_ip=client_ip,
             method=request.method,
@@ -180,9 +192,17 @@ async def hikvision_webhook(request: Request) -> dict:
             parts=parts,
             payload=payload,
             files=files,
+            mac_address=format_mac(mac) or None,
+            branch=branch.code if branch else None,
         )
-        forward_in_background(payload, files)
-        logger.info("Hikvision event from %s: %s | files: %s", client_ip, payload, files)
+        forward_in_background(payload, files, branch)
+        logger.info(
+            "Hikvision event from %s [%s]: %s | files: %s",
+            client_ip,
+            branch.code if branch else "-",
+            payload,
+            files,
+        )
     except Exception:
         # Ошибка разбора или БД не должна приводить к повторной отправке события
         logger.exception("Failed to process Hikvision event")
