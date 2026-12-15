@@ -7,6 +7,10 @@
 Колонки access_logs читаются из самой базы, значения приводятся к их реальным
 типам, а отсутствующие колонки пропускаются. Поэтому код не ломается, если
 схема таблицы немного отличается.
+
+Филиал пишется в колонку branch, если она есть в access_logs. Сама колонка
+автоматически не создаётся: это чужая база. Добавить вручную:
+    ALTER TABLE public.access_logs ADD COLUMN branch VARCHAR(32);
 """
 import logging
 from datetime import datetime
@@ -68,7 +72,7 @@ def attendance_enabled() -> bool:
 
 
 def extract_events(payload: list) -> list[dict]:
-    """Достаёт из разобранного тела события прохода с кодом сотрудника."""
+    """Достаёт из разобранного тела события проходы с кодом сотрудника."""
     events: list[dict] = []
     for item in payload:
         if not isinstance(item, dict) or item.get("eventType") != "AccessControllerEvent":
@@ -109,7 +113,12 @@ async def load_columns(session) -> dict[str, tuple[str, bool]]:
     return _columns
 
 
-def build_values(item: dict, local: datetime, names: tuple[str | None, str | None]) -> dict:
+def build_values(
+    item: dict,
+    local: datetime,
+    names: tuple[str | None, str | None],
+    branch_code: str | None,
+) -> dict:
     details = item["AccessControllerEvent"]
     first_name, last_name = names
     if first_name is None and last_name is None:
@@ -127,6 +136,7 @@ def build_values(item: dict, local: datetime, names: tuple[str | None, str | Non
         "card_no": str(card) if card else None,
         "first_name": first_name,
         "last_name": last_name,
+        "branch": branch_code,
     }
 
 
@@ -149,7 +159,7 @@ async def insert_row(session, columns: dict[str, tuple[str, bool]], values: dict
     await session.execute(text(sql), params)
 
 
-async def forward_item(session, item: dict) -> bool:
+async def forward_item(session, item: dict, branch_code: str | None) -> bool:
     """Записывает один проход. Возвращает False, если такая отметка уже есть."""
     columns = await load_columns(session)
     local = parse_local_time(item)
@@ -168,11 +178,11 @@ async def forward_item(session, item: dict) -> bool:
         row = (await session.execute(NAME_SQL, {"employee_id": employee_id})).first()
         if row is not None:
             names = (row[0], row[1])
-    await insert_row(session, columns, build_values(item, local, names))
+    await insert_row(session, columns, build_values(item, local, names, branch_code))
     return True
 
 
-async def forward_payload(payload: list) -> None:
+async def forward_payload(payload: list, branch_code: str | None = None) -> None:
     """Пересылает все проходы из тела события. Не бросает исключений."""
     if _sessions is None:
         return
@@ -180,11 +190,12 @@ async def forward_payload(payload: list) -> None:
         try:
             async with _sessions() as session:
                 async with session.begin():
-                    added = await forward_item(session, item)
+                    added = await forward_item(session, item, branch_code)
             logger.info(
-                "Attendance %s: employee=%s",
+                "Attendance %s: employee=%s branch=%s",
                 "added" if added else "duplicate skipped",
                 item["AccessControllerEvent"]["employeeNoString"],
+                branch_code or "-",
             )
         except Exception:
             logger.exception("Failed to forward event to attendance DB")
